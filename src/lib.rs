@@ -130,9 +130,8 @@ impl StandingWave {
                 for ni in 1..=n as u32 {
                     for nj in 1..=n as u32 {
                         let f = c
-                            * ((ni as f64 / dims[i]).powi(2)
-                                + (nj as f64 / dims[j]).powi(2))
-                            .sqrt();
+                            * ((ni as f64 / dims[i]).powi(2) + (nj as f64 / dims[j]).powi(2))
+                                .sqrt();
                         modes.push(f);
                     }
                 }
@@ -306,11 +305,11 @@ impl SignalPath {
         let (w, d, h) = room.dimensions;
         // Image source method: reflect source across each wall
         let images = [
-            (-sx, sy, sz),       // left wall x=0
+            (-sx, sy, sz),          // left wall x=0
             (2.0 * w - sx, sy, sz), // right wall x=w
-            (sx, -sy, sz),       // front wall y=0
+            (sx, -sy, sz),          // front wall y=0
             (sx, 2.0 * d - sy, sz), // back wall y=d
-            (sx, sy, -sz),       // floor z=0
+            (sx, sy, -sz),          // floor z=0
             (sx, sy, 2.0 * h - sz), // ceiling z=h
         ];
         images
@@ -435,7 +434,9 @@ pub struct AcousticDiff {
 
 impl AcousticDiff {
     pub fn is_similar(&self) -> bool {
-        self.rt60_diff.abs() < 0.3 && (self.mode_count_diff.abs() as f64) < self.mode_count_diff.unsigned_abs().max(1) as f64 * 0.2
+        self.rt60_diff.abs() < 0.3
+            && (self.mode_count_diff.abs() as f64)
+                < self.mode_count_diff.unsigned_abs().max(1) as f64 * 0.2
     }
 }
 
@@ -450,12 +451,8 @@ pub struct RoomAcousticsEngine {
 
 impl RoomAcousticsEngine {
     pub fn new(room: AcousticRoom) -> Self {
-        let reverb = Reverb {
-            room: room.clone(),
-        };
-        let standing = StandingWave {
-            room: room.clone(),
-        };
+        let reverb = Reverb { room: room.clone() };
+        let standing = StandingWave { room: room.clone() };
         Self {
             room,
             reverb,
@@ -465,7 +462,9 @@ impl RoomAcousticsEngine {
 
     pub fn full_analysis(&self) -> AcousticAnalysis {
         let rt60 = self.reverb.rt60();
-        let modes = self.standing.all_modes(self.standing.schroeder_frequency().max(100.0));
+        let modes = self
+            .standing
+            .all_modes(self.standing.schroeder_frequency().max(100.0));
         let schroeder = self.standing.schroeder_frequency();
         let profile = ResonanceProfile {
             modes: modes.clone(),

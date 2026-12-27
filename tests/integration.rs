@@ -366,8 +366,16 @@ mod tests {
     #[test]
     fn test_problem_frequencies() {
         let modes = vec![
-            RoomMode { frequency: 100.0, mode_type: ModeType::Axial, indices: (1, 0, 0) },
-            RoomMode { frequency: 102.0, mode_type: ModeType::Axial, indices: (0, 1, 0) },
+            RoomMode {
+                frequency: 100.0,
+                mode_type: ModeType::Axial,
+                indices: (1, 0, 0),
+            },
+            RoomMode {
+                frequency: 102.0,
+                mode_type: ModeType::Axial,
+                indices: (0, 1, 0),
+            },
         ];
         let profile = ResonanceProfile {
             modes,
