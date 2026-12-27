@@ -1,9 +1,11 @@
 [package]
 name = "lau-room-acoustics"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Room acoustics for PLATO — reverb, resonance, standing waves"
 license = "MIT"
+repository = "https://github.com/SuperInstance/lau-room-acoustics"
+exclude = ["AGENT.md", "memory/"]
 
 [lib]
 name = "lau_room_acoustics"

@@ -21,7 +21,7 @@ Room acoustics reduces to geometry and wave physics. A rectangular room's resona
 
 ```toml
 [dependencies]
-lau-room-acoustics = "0.1"
+lau-room-acoustics = "0.2"
 ```
 
 Or:
@@ -48,11 +48,10 @@ fn main() {
 
     // Run full analysis
     let engine = RoomAcousticsEngine::new(room);
-    let analysis = engine.full_analysis();
+    let analysis = engine.full_analysis().expect("usable room");
 
     println!("{}", analysis.summary());
-    // → Room "studio-a": RT60=0.452s, 42 modes below Schröder freq (128.3 Hz),
-    //   character: dead (dry). 3 problem frequencies detected.
+    // prints one line: RT60, the mode count, the character, the problems
 }
 ```
 
@@ -96,7 +95,7 @@ Reverberation calculations using the Sabine equation:
 | Method | Description |
 |--------|-------------|
 | `rt60()` | RT60 = 0.161 × V / (α × S) |
-| `early_decay_time()` | EDT ≈ 0.8 × RT60 |
+| `early_decay_time()` | Equals RT60: the model has one exponential decay |
 | `clarity_c50()` | C₅₀ in dB (early-to-late energy ratio at 50ms) |
 | `clarity_c80()` | C₈₀ in dB (early-to-late energy ratio at 80ms) |
 | `definition_d50()` | D₅₀ (fraction of energy in first 50ms) |
@@ -107,7 +106,7 @@ Computes resonant modes for the room:
 
 | Method | Description |
 |--------|-------------|
-| `axial_modes(n)` | First *n* modes for each dimension |
+| `axial_modes(n)` | First *n* modes for each dimension (these four return a `Result`) |
 | `tangential_modes(n)` | Modes involving two dimensions |
 | `oblique_modes(n)` | Modes involving all three dimensions |
 | `all_modes(max_freq)` | All modes up to a frequency, classified by type |
@@ -143,8 +142,8 @@ Time-domain impulse response with spectral analysis:
 |--------|-------------|
 | `direct_sound_idx()` | Index of first non-zero sample |
 | `energy()` | Total energy Σs² |
-| `frequency_spectrum()` | DFT magnitude spectrum (O(N²)) |
-| `is_causal()` | True if all samples before direct sound are ~zero |
+| `frequency_spectrum()` | DFT magnitudes, bins 0 to N/2 (O(N²)) |
+| `is_causal(emitted_at)` | True if every sample before the source started is silent |
 
 ### `RoomAcousticsEngine`
 
@@ -153,8 +152,8 @@ All-in-one engine combining reverb, standing waves, and analysis:
 | Method | Description |
 |--------|-------------|
 | `new(room)` | Create engine |
-| `full_analysis()` | `AcousticAnalysis` with RT60, modes, character, problems |
-| `compare(other)` | `AcousticDiff` between two rooms |
+| `full_analysis()` | `Result` of an `AcousticAnalysis` with RT60, modes, character, problems |
+| `compare(other)` | `Result` of an `AcousticDiff` between two rooms |
 
 ### `AcousticAnalysis`
 
@@ -172,6 +171,10 @@ pub struct AcousticAnalysis {
 ```
 
 `summary()` returns a human-readable one-liner.
+
+## Bad Input
+
+A room needs positive finite sizes and an absorption above 0 and at most 1 (`AcousticRoom::check()`). For any other room the `f64` results are NaN, meaning not known, and the calls that return a `Result` give an error. Mode searches needing more than `MAX_MODES` (4,000,000) candidates are also errors.
 
 ## How It Works
 
@@ -201,9 +204,11 @@ where $V$ is volume, $\alpha$ is the average absorption coefficient, and $S$ is 
 
 Derived from the exponential decay model:
 
-$$C_{50} = 10 \log_{10}\frac{1 - e^{-6.91 \times 0.05 / RT_{60}}}{e^{-6.91 \times 0.05 / RT_{60}}}$$
+$$C_{50} = 10 \log_{10}\left(e^{13.8 \times 0.05 / RT_{60}} - 1\right)$$
 
-$$D_{50} = 1 - e^{-6.91 \times 0.05 / RT_{60}}$$
+$$D_{50} = 1 - e^{-13.8 \times 0.05 / RT_{60}}$$
+
+The energy falls by 60 dB, a factor of $10^6$, in $RT_{60}$; $13.8 \approx \ln 10^6$.
 
 ### Schröder Frequency
 
@@ -229,7 +234,7 @@ Relative to the signal at 1 metre.
 
 ## Testing
 
-67 integration tests covering reverb calculations, mode classification, resonance profiles, signal paths, impulse responses, full analysis, and room comparison.
+Integration tests covering reverb calculations, mode classification, resonance profiles, signal paths, impulse responses, full analysis, and room comparison.
 
 ```bash
 cargo test
