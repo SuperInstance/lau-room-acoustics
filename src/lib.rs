@@ -23,6 +23,26 @@ impl AcousticRoom {
         let (w, d, h) = self.dimensions;
         2.0 * (w * d + d * h + w * h)
     }
+
+    /// An error unless the sizes are positive and finite, the absorption is in
+    /// (0, 1] and the temperature gives a positive speed of sound.
+    pub fn check(&self) -> Result<(), String> {
+        let (w, d, h) = self.dimensions;
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if ![w, d, h, self.volume(), self.surface_area()]
+            .into_iter()
+            .all(positive)
+        {
+            return Err(format!("room sizes {:?} are not usable", self.dimensions));
+        }
+        if !(self.absorption > 0.0 && self.absorption <= 1.0) {
+            return Err(format!("absorption {} is not in (0, 1]", self.absorption));
+        }
+        if !positive(self.speed_of_sound()) {
+            return Err(format!("temperature {} is not usable", self.temperature));
+        }
+        Ok(())
+    }
 }
 
 // ── ModeType ──────────────────────────────────────────────────────────────────
@@ -61,35 +81,43 @@ pub struct Reverb {
 }
 
 impl Reverb {
-    /// Sabine equation: RT60 = 0.161 * V / (A * S)
+    /// Sabine equation: RT60 = 0.161 * V / (absorption * S), air absorption
+    /// ignored. NaN (not known) if [`AcousticRoom::check`] refuses the room.
     pub fn rt60(&self) -> f64 {
-        let a = self.room.absorption.max(0.001); // avoid division by zero
-        0.161 * self.room.volume() / (a * self.room.surface_area())
+        if self.room.check().is_err() {
+            return f64::NAN;
+        }
+        0.161 * self.room.volume() / (self.room.absorption * self.room.surface_area())
     }
 
+    /// The decay model here is a single exponential, so this equals RT60.
     pub fn early_decay_time(&self) -> f64 {
-        self.rt60() * 0.8
+        self.rt60()
     }
 
+    /// Decay exponent at time `t`: the energy falls by 60 dB (a factor of 10^6) in RT60.
+    fn decay_exponent(&self, t: f64) -> f64 {
+        1e6_f64.ln() * t / self.rt60()
+    }
+
+    /// Early-to-late energy ratio in dB, split at 50 ms.
     pub fn clarity_c50(&self) -> f64 {
-        let rt60 = self.rt60();
-        let early = 1.0 - (-6.91 * 0.05 / rt60).exp();
-        let late = (-6.91 * 0.05 / rt60).exp();
-        10.0 * (early / late.max(1e-10)).log10()
+        10.0 * self.decay_exponent(0.05).exp_m1().log10()
     }
 
+    /// Early-to-late energy ratio in dB, split at 80 ms.
     pub fn clarity_c80(&self) -> f64 {
-        let rt60 = self.rt60();
-        let early = 1.0 - (-6.91 * 0.08 / rt60).exp();
-        let late = (-6.91 * 0.08 / rt60).exp();
-        10.0 * (early / late.max(1e-10)).log10()
+        10.0 * self.decay_exponent(0.08).exp_m1().log10()
     }
 
+    /// Fraction of the energy that arrives in the first 50 ms.
     pub fn definition_d50(&self) -> f64 {
-        let rt60 = self.rt60();
-        1.0 - (-6.91 * 0.05 / rt60).exp()
+        -(-self.decay_exponent(0.05)).exp_m1()
     }
 }
+
+/// The most modes, or mode candidates, that one call will work through.
+pub const MAX_MODES: usize = 4_000_000;
 
 // ── StandingWave ──────────────────────────────────────────────────────────────
 
@@ -99,108 +127,97 @@ pub struct StandingWave {
 }
 
 impl StandingWave {
-    /// Axial modes for a given dimension index (0=x, 1=y, 2=z), up to n modes
-    pub fn axial_modes(&self, n: usize) -> Vec<f64> {
+    /// The first `n` axial modes of each of the three dimensions, sorted.
+    pub fn axial_modes(&self, n: usize) -> Result<Vec<f64>, String> {
+        self.first_modes(n, 1)
+    }
+
+    /// Two-dimensional modes with both indices in `1..=n`, sorted.
+    pub fn tangential_modes(&self, n: usize) -> Result<Vec<f64>, String> {
+        self.first_modes(n, 2)
+    }
+
+    /// Three-dimensional modes with all indices in `1..=n`, sorted.
+    pub fn oblique_modes(&self, n: usize) -> Result<Vec<f64>, String> {
+        self.first_modes(n, 3)
+    }
+
+    fn frequency(&self, nx: usize, ny: usize, nz: usize) -> f64 {
+        let (lx, ly, lz) = self.room.dimensions;
+        self.room.speed_of_sound() / 2.0
+            * ((nx as f64 / lx).powi(2) + (ny as f64 / ly).powi(2) + (nz as f64 / lz).powi(2))
+                .sqrt()
+    }
+
+    /// Modes with exactly `used` non-zero indices, each in `1..=n`.
+    fn first_modes(&self, n: usize, used: u32) -> Result<Vec<f64>, String> {
+        self.room.check()?;
+        let count = n
+            .checked_pow(used)
+            .and_then(|c| c.checked_mul(if used == 3 { 1 } else { 3 }));
+        if !matches!(count, Some(c) if c <= MAX_MODES) {
+            return Err(format!("more than {MAX_MODES} modes asked for"));
+        }
+        let mut modes = Vec::new();
+        for axes in 1u8..8 {
+            if axes.count_ones() != used {
+                continue;
+            }
+            let top = |bit: u8| if axes & bit != 0 { (1, n) } else { (0, 0) };
+            let ((x0, x1), (y0, y1), (z0, z1)) = (top(1), top(2), top(4));
+            for nx in x0..=x1 {
+                for ny in y0..=y1 {
+                    for nz in z0..=z1 {
+                        modes.push(self.frequency(nx, ny, nz));
+                    }
+                }
+            }
+        }
+        modes.sort_by(f64::total_cmp);
+        Ok(modes)
+    }
+
+    /// Every mode at or below `max_freq` Hz, sorted and classified. An error if
+    /// finding them would take more than [`MAX_MODES`] candidates.
+    pub fn all_modes(&self, max_freq: f64) -> Result<Vec<RoomMode>, String> {
+        self.room.check()?;
+        if !(max_freq.is_finite() && max_freq >= 0.0) {
+            return Err(format!("maximum frequency {max_freq} is not usable"));
+        }
         let c = self.room.speed_of_sound();
-        let dims = [
-            self.room.dimensions.0,
-            self.room.dimensions.1,
-            self.room.dimensions.2,
-        ];
-        let mut modes = Vec::new();
-        for &dim in &dims {
-            for i in 1..=n {
-                modes.push((c / 2.0) * (i as f64 / dim));
-            }
-        }
-        modes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        modes
-    }
-
-    pub fn tangential_modes(&self, n: usize) -> Vec<f64> {
-        let c = self.room.speed_of_sound() / 2.0;
-        let dims = [
-            self.room.dimensions.0,
-            self.room.dimensions.1,
-            self.room.dimensions.2,
-        ];
-        let mut modes = Vec::new();
-        for i in 0..3 {
-            for j in (i + 1)..3 {
-                for ni in 1..=n as u32 {
-                    for nj in 1..=n as u32 {
-                        let f = c
-                            * ((ni as f64 / dims[i]).powi(2)
-                                + (nj as f64 / dims[j]).powi(2))
-                            .sqrt();
-                        modes.push(f);
-                    }
-                }
-            }
-        }
-        modes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        modes
-    }
-
-    pub fn oblique_modes(&self, n: usize) -> Vec<f64> {
-        let c = self.room.speed_of_sound() / 2.0;
         let (lx, ly, lz) = self.room.dimensions;
-        let mut modes = Vec::new();
-        for nx in 1..=n as u32 {
-            for ny in 1..=n as u32 {
-                for nz in 1..=n as u32 {
-                    let f = c
-                        * ((nx as f64 / lx).powi(2)
-                            + (ny as f64 / ly).powi(2)
-                            + (nz as f64 / lz).powi(2))
-                        .sqrt();
-                    modes.push(f);
-                }
-            }
+        // Each axis has its own highest index; a longer side has more.
+        let top = [lx, ly, lz].map(|l| (max_freq * 2.0 * l / c).floor() + 1.0);
+        if top.iter().map(|t| t + 1.0).product::<f64>() > MAX_MODES as f64 {
+            return Err(format!(
+                "modes up to {max_freq} Hz need more than {MAX_MODES} candidates"
+            ));
         }
-        modes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        modes
-    }
-
-    pub fn all_modes(&self, max_freq: f64) -> Vec<RoomMode> {
-        let c = self.room.speed_of_sound() / 2.0;
-        let (lx, ly, lz) = self.room.dimensions;
-        let max_n = ((max_freq * 2.0 * lx.min(ly).min(lz) / self.room.speed_of_sound()).ceil()
-            as u32)
-            .max(20);
+        let [mx, my, mz] = top.map(|t| t as usize);
         let mut modes = Vec::new();
-
-        for nx in 0..=max_n {
-            for ny in 0..=max_n {
-                for nz in 0..=max_n {
-                    if nx == 0 && ny == 0 && nz == 0 {
-                        continue;
-                    }
-                    let f = c
-                        * ((nx as f64 / lx).powi(2)
-                            + (ny as f64 / ly).powi(2)
-                            + (nz as f64 / lz).powi(2))
-                        .sqrt();
-                    if f > max_freq {
-                        continue;
-                    }
+        for nx in 0..=mx {
+            for ny in 0..=my {
+                for nz in 0..=mz {
                     let nonzero = (nx > 0) as u8 + (ny > 0) as u8 + (nz > 0) as u8;
                     let mode_type = match nonzero {
+                        0 => continue,
                         1 => ModeType::Axial,
                         2 => ModeType::Tangential,
                         _ => ModeType::Oblique,
                     };
-                    modes.push(RoomMode {
-                        frequency: f,
-                        mode_type,
-                        indices: (nx, ny, nz),
-                    });
+                    let f = self.frequency(nx, ny, nz);
+                    if f <= max_freq {
+                        modes.push(RoomMode {
+                            frequency: f,
+                            mode_type,
+                            indices: (nx as u32, ny as u32, nz as u32),
+                        });
+                    }
                 }
             }
         }
-
-        modes.sort_by(|a, b| a.frequency.partial_cmp(&b.frequency).unwrap());
-        modes
+        modes.sort_by(|a, b| a.frequency.total_cmp(&b.frequency));
+        Ok(modes)
     }
 
     /// Modes per Hz at a given frequency (approximate)
@@ -221,8 +238,6 @@ impl StandingWave {
         }
         .rt60();
         let v = self.room.volume();
-        // f_s = 2000 * sqrt(RT60 / V)  (approximate form)
-        // More standard: f_s = c/2 * sqrt(RT60/V) ... but commonly:
         2000.0 * (rt60 / v).sqrt()
     }
 }
@@ -270,7 +285,7 @@ impl ResonanceProfile {
         let mut problems = Vec::new();
         let sorted: Vec<&RoomMode> = {
             let mut m: Vec<&RoomMode> = self.modes.iter().collect();
-            m.sort_by(|a, b| a.frequency.partial_cmp(&b.frequency).unwrap());
+            m.sort_by(|a, b| a.frequency.total_cmp(&b.frequency));
             m
         };
         for window in sorted.windows(2) {
@@ -299,18 +314,26 @@ impl SignalPath {
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
 
-    /// Shortest first reflection: check all 6 walls
+    /// Shortest first reflection over the 6 walls. NaN (not known) if the room
+    /// is refused or the source or listener is outside it.
     pub fn first_reflection_distance(&self, room: &AcousticRoom) -> f64 {
+        let inside = |p: (f64, f64, f64)| {
+            let (w, d, h) = room.dimensions;
+            (0.0..=w).contains(&p.0) && (0.0..=d).contains(&p.1) && (0.0..=h).contains(&p.2)
+        };
+        if room.check().is_err() || !inside(self.source) || !inside(self.listener) {
+            return f64::NAN;
+        }
         let (sx, sy, sz) = self.source;
         let (lx, ly, lz) = self.listener;
         let (w, d, h) = room.dimensions;
         // Image source method: reflect source across each wall
         let images = [
-            (-sx, sy, sz),       // left wall x=0
+            (-sx, sy, sz),          // left wall x=0
             (2.0 * w - sx, sy, sz), // right wall x=w
-            (sx, -sy, sz),       // front wall y=0
+            (sx, -sy, sz),          // front wall y=0
             (sx, 2.0 * d - sy, sz), // back wall y=d
-            (sx, sy, -sz),       // floor z=0
+            (sx, sy, -sz),          // floor z=0
             (sx, sy, 2.0 * h - sz), // ceiling z=h
         ];
         images
@@ -331,10 +354,11 @@ impl SignalPath {
         distance / speed * 1000.0
     }
 
-    /// Inverse square law attenuation (relative to 1m reference)
+    /// Inverse square law attenuation (relative to 1m reference).
+    /// NaN (not known) for a distance that is not positive.
     pub fn attenuation(&self, distance: f64) -> f64 {
         if distance <= 0.0 {
-            return 1.0;
+            return f64::NAN;
         }
         1.0 / (distance * distance)
     }
@@ -360,15 +384,15 @@ impl ImpulseResponse {
         self.samples.iter().map(|s| s * s).sum()
     }
 
-    /// Simple DFT magnitude spectrum
+    /// DFT magnitudes divided by the length, bins `0..=n/2`; bin `k` is
+    /// `k * sample_rate / n` Hz. Takes time proportional to n squared.
     pub fn frequency_spectrum(&self) -> Vec<f64> {
         let n = self.samples.len();
         if n == 0 {
             return Vec::new();
         }
-        let half = n / 2;
-        let mut spectrum = Vec::with_capacity(half);
-        for k in 0..half {
+        let mut spectrum = Vec::with_capacity(n / 2 + 1);
+        for k in 0..=n / 2 {
             let mut re = 0.0;
             let mut im = 0.0;
             for (t, s) in self.samples.iter().enumerate() {
@@ -381,9 +405,12 @@ impl ImpulseResponse {
         spectrum
     }
 
-    pub fn is_causal(&self) -> bool {
-        let idx = self.direct_sound_idx();
-        self.samples[..idx].iter().all(|&s| s.abs() < 1e-10)
+    /// Whether every sample before index `emitted_at`, when the source started,
+    /// is silent. False if the recording is shorter than that.
+    pub fn is_causal(&self, emitted_at: usize) -> bool {
+        self.samples
+            .get(..emitted_at)
+            .is_some_and(|early| early.iter().all(|s| s.abs() <= 1e-10))
     }
 }
 
@@ -430,12 +457,16 @@ impl AcousticAnalysis {
 pub struct AcousticDiff {
     pub rt60_diff: f64,
     pub mode_count_diff: i32,
+    /// The larger of the two mode counts.
+    pub mode_count_max: usize,
     pub volume_ratio: f64,
 }
 
 impl AcousticDiff {
+    /// RT60 within 0.3 s and mode counts within 20 % of the larger one.
     pub fn is_similar(&self) -> bool {
-        self.rt60_diff.abs() < 0.3 && (self.mode_count_diff.abs() as f64) < self.mode_count_diff.unsigned_abs().max(1) as f64 * 0.2
+        self.rt60_diff.abs() < 0.3
+            && self.mode_count_diff.unsigned_abs() as f64 <= 0.2 * self.mode_count_max as f64
     }
 }
 
@@ -450,12 +481,8 @@ pub struct RoomAcousticsEngine {
 
 impl RoomAcousticsEngine {
     pub fn new(room: AcousticRoom) -> Self {
-        let reverb = Reverb {
-            room: room.clone(),
-        };
-        let standing = StandingWave {
-            room: room.clone(),
-        };
+        let reverb = Reverb { room: room.clone() };
+        let standing = StandingWave { room: room.clone() };
         Self {
             room,
             reverb,
@@ -463,35 +490,48 @@ impl RoomAcousticsEngine {
         }
     }
 
-    pub fn full_analysis(&self) -> AcousticAnalysis {
-        let rt60 = self.reverb.rt60();
-        let modes = self.standing.all_modes(self.standing.schroeder_frequency().max(100.0));
-        let schroeder = self.standing.schroeder_frequency();
+    /// Analyse the room. `mode_count` counts the modes up to the Schroeder
+    /// frequency; problem frequencies are searched up to that or 100 Hz,
+    /// whichever is higher.
+    pub fn full_analysis(&self) -> Result<AcousticAnalysis, String> {
+        self.room.check()?;
+        let reverb = Reverb {
+            room: self.room.clone(),
+        };
+        let standing = StandingWave {
+            room: self.room.clone(),
+        };
+        let rt60 = reverb.rt60();
+        let schroeder = standing.schroeder_frequency();
+        let modes = standing.all_modes(schroeder.max(100.0))?;
+        let mode_count = modes.iter().filter(|m| m.frequency <= schroeder).count();
         let profile = ResonanceProfile {
-            modes: modes.clone(),
+            modes,
             rt60,
             schroeder_freq: schroeder,
         };
-        AcousticAnalysis {
+        Ok(AcousticAnalysis {
             room_id: self.room.id.clone(),
             rt60,
-            mode_count: modes.len(),
+            mode_count,
             schroeder_freq: schroeder,
             is_dead: profile.is_dead(),
             is_live: profile.is_live(),
             is_balanced: profile.is_balanced(),
             problem_frequencies: profile.problem_frequencies(10.0),
-        }
+        })
     }
 
-    pub fn compare(&self, other: &RoomAcousticsEngine) -> AcousticDiff {
-        let self_modes = self.standing.all_modes(500.0);
-        let other_modes = other.standing.all_modes(500.0);
-        AcousticDiff {
+    /// Compare two rooms, counting modes up to 500 Hz.
+    pub fn compare(&self, other: &RoomAcousticsEngine) -> Result<AcousticDiff, String> {
+        let self_modes = self.standing.all_modes(500.0)?.len();
+        let other_modes = other.standing.all_modes(500.0)?.len();
+        Ok(AcousticDiff {
             rt60_diff: self.reverb.rt60() - other.reverb.rt60(),
-            mode_count_diff: self_modes.len() as i32 - other_modes.len() as i32,
-            volume_ratio: self.room.volume() / other.room.volume().max(1e-10),
-        }
+            mode_count_diff: self_modes as i32 - other_modes as i32,
+            mode_count_max: self_modes.max(other_modes),
+            volume_ratio: self.room.volume() / other.room.volume(),
+        })
     }
 }
 

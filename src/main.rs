@@ -8,6 +8,8 @@ fn main() {
         temperature: 20.0,
     };
     let engine = RoomAcousticsEngine::new(room);
-    let analysis = engine.full_analysis();
-    println!("{}", analysis.summary());
+    match engine.full_analysis() {
+        Ok(analysis) => println!("{}", analysis.summary()),
+        Err(e) => eprintln!("{e}"),
+    }
 }
